@@ -1,0 +1,140 @@
+"""
+信号生成模块：保留原有 ArraySignalGenerator 和 DBJDOADataset，
+新增 DA_MUSIC_Dataset，用于生成 DA‑MUSIC 所需的时域数据。
+"""
+
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+# ---------- 基础信号生成器（与 DB‑JDOAnet 完全一致） ----------
+class ArraySignalGenerator:
+    def __init__(self, M=16, d_lambda=0.5, angle_range=(-60, 60), min_sep=3, K_max=5):
+        self.M = M
+        self.d_lambda = d_lambda
+        self.angle_range = angle_range
+        self.min_sep = min_sep
+        self.K_max = K_max
+
+    def generate_angles(self, K):
+        angles = []
+        while len(angles) < K:
+            new_angle = np.random.uniform(*self.angle_range)
+            if all(abs(new_angle - a) >= self.min_sep for a in angles):
+                angles.append(new_angle)
+        return np.sort(angles)
+
+    def steering_vector(self, theta_deg):
+        theta_rad = np.deg2rad(theta_deg)
+        m = np.arange(self.M)
+        phase = -1j * 2 * np.pi * self.d_lambda * m * np.sin(theta_rad)
+        return np.exp(phase).reshape(-1, 1)
+
+    def array_manifold(self, thetas):
+        return np.hstack([self.steering_vector(t) for t in thetas])
+
+    def generate_sample(self, K, SNR_dB, T):
+        thetas = self.generate_angles(K)
+        S = np.sqrt(0.5) * (np.random.randn(K, T) + 1j * np.random.randn(K, T))
+        A = self.array_manifold(thetas)
+        X_clean = A @ S
+
+        SNR_linear = 10 ** (SNR_dB / 10)
+        noise_power = 1.0 / SNR_linear
+        noise_std = np.sqrt(noise_power / 2)
+        N = noise_std * (np.random.randn(self.M, T) + 1j * np.random.randn(self.M, T))
+
+        X_noisy = X_clean + N   # shape (M, T)
+        return X_noisy, thetas, K
+
+
+# ---------- DB‑JDOAnet 使用的数据集（保持不变） ----------
+class DBJDOADataset(Dataset):
+    def __init__(self, M=16, snr_list=None, T_list=None, K_list=None,
+                 samples_per_param=2000, angle_range=(-60, 60), min_sep=3,
+                 K_max=5, mode='train', val_size=15000):
+        self.generator = ArraySignalGenerator(M=M, angle_range=angle_range,
+                                              min_sep=min_sep, K_max=K_max)
+        if snr_list is None:
+            snr_list = [-15, -12, -9, -6, -3, 0]
+        if T_list is None:
+            T_list = [20, 50, 100, 200, 500]
+        if K_list is None:
+            K_list = [1, 2, 3, 4, 5]
+
+        self.configs = []
+        for K_val in K_list:
+            for snr in snr_list:
+                for T in T_list:
+                    for _ in range(samples_per_param):
+                        self.configs.append((K_val, snr, T))
+
+        if mode == 'val':
+            np.random.seed(42)
+            np.random.shuffle(self.configs)
+            self.configs = self.configs[:val_size]
+        else:
+            np.random.shuffle(self.configs)
+
+    def __len__(self):
+        return len(self.configs)
+
+    def __getitem__(self, idx):
+        K, snr, T = self.configs[idx]
+        R, thetas, K = self.generator.generate_sample(K, snr, T)
+        real = np.real(R).astype(np.float32)
+        imag = np.imag(R).astype(np.float32)
+        X_in = np.stack([real, imag], axis=0)          # (2, M, M)
+        X_target = X_in.copy()
+        return (torch.from_numpy(X_in),
+                torch.from_numpy(X_target),
+                torch.from_numpy(thetas),
+                K)
+
+
+# ---------- DA‑MUSIC 专用数据集 ----------
+class DA_MUSIC_Dataset(Dataset):
+    """
+    生成与 DB‑JDOAnet 完全相同参数组合的时域信号；
+    输出：
+        X_in   : (2*M, T)  实部、虚部交替堆叠的输入张量
+        thetas : (K,)       真实角度（度）
+        K      : int        真实信源数
+    """
+    def __init__(self, M=16, snr_list=None, T_list=None, K_list=None,
+                 samples_per_param=2000, angle_range=(-60, 60), min_sep=3,
+                 mode='train', val_size=15000):
+        self.generator = ArraySignalGenerator(M=M, angle_range=angle_range,
+                                              min_sep=min_sep, K_max=5)
+        if snr_list is None:
+            snr_list = [-15, -12, -9, -6, -3, 0]
+        if T_list is None:
+            T_list = [200]
+        if K_list is None:
+            K_list = [1, 2, 3, 4, 5]
+
+        self.configs = []
+        for K_val in K_list:
+            for snr in snr_list:
+                for T in T_list:
+                    for _ in range(samples_per_param):
+                        self.configs.append((K_val, snr, T))
+
+        if mode == 'val':
+            np.random.seed(42)
+            np.random.shuffle(self.configs)
+            self.configs = self.configs[:val_size]
+        else:
+            np.random.shuffle(self.configs)
+
+    def __len__(self):
+        return len(self.configs)
+
+    def __getitem__(self, idx):
+        K, snr, T = self.configs[idx]
+        X_noisy, thetas, K = self.generator.generate_sample(K, snr, T)   # X_noisy: (M, T)
+        # 实虚部分离并交替堆叠： (2*M, T)
+        real_part = np.real(X_noisy).astype(np.float32)
+        imag_part = np.imag(X_noisy).astype(np.float32)
+        X_in = np.concatenate([real_part, imag_part], axis=0)  # (2M, T)
+        return torch.from_numpy(X_in), torch.from_numpy(thetas), K
